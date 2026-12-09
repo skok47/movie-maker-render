@@ -1,0 +1,84 @@
+name: render
+# Renders story parts on free GitHub runners. Code and job bundles are AES-256 encrypted; the key is the secret CODE_KEY.
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: "batch name (jobs/<batch>.enc must exist)"
+        required: true
+concurrency:
+  group: render-${{ inputs.batch }}
+permissions:
+  contents: write
+env:
+  BATCH: ${{ inputs.batch }}
+  CODE_KEY: ${{ secrets.CODE_KEY }}
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      ids: ${{ steps.p.outputs.ids }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        run: |
+          set +x
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:CODE_KEY -in "jobs/$BATCH.enc" -out /tmp/jobs.txt
+          n=$(grep -c . /tmp/jobs.txt)
+          echo "ids=$(seq 0 $((n-1)) | paste -sd, | sed 's/^/[/;s/$/]/')" >> "$GITHUB_OUTPUT"
+          echo "$n parts, $n runners"
+          gh release view "renders-$BATCH" >/dev/null 2>&1 || gh release create "renders-$BATCH" --draft --title "renders-$BATCH" --notes "cloud renders" >/dev/null
+  render:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        id: ${{ fromJSON(needs.plan.outputs.ids) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: tools
+        run: |
+          set +x
+          curl -sL -o /tmp/ff.tar.xz https://johnvansickle.com/ffmpeg/old-releases/ffmpeg-7.0.2-amd64-static.tar.xz
+          mkdir -p /tmp/ff && tar xf /tmp/ff.tar.xz -C /tmp/ff --strip-components=1
+          sudo cp /tmp/ff/ffmpeg /usr/local/bin/ffmpeg
+          sudo apt-get update -qq && sudo apt-get install -y -qq libgl1 libfontconfig1 libegl1 time >/dev/null
+          pip install -q numpy==2.2.6 pillow==12.3.0 scipy==1.15.3 skia-python==144.1 soundfile==0.14.0
+          ffmpeg -version | head -1
+      - name: decrypt
+        run: |
+          set +x
+          mkdir -p /tmp/work && cd /tmp/work
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:CODE_KEY -in "$GITHUB_WORKSPACE/code.tar.enc" | tar xz
+          aid=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.name==\"in-$BATCH\") | .assets[] | select(.name==\"b${{ matrix.id }}.tar.enc\") | .id")
+          gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$aid" > "b${{ matrix.id }}.tar.enc"
+          mkdir job
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:CODE_KEY -in "b${{ matrix.id }}.tar.enc" | tar xz -C job
+          rm -f "b${{ matrix.id }}.tar.enc"
+          echo "bundle ok: $(ls job/script.cast_work/voice_cache | wc -l) voice files"
+      - name: render quietly
+        run: |
+          set +x
+          cd /tmp/work
+          NO_TTS=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/time -v python3 tools/story.py render job/script.cast.json out.mp4 4 > render.log 2> time.log || echo "render failed (rc $?)"
+          grep -E "Maximum resident|Elapsed" time.log | sed 's/^\s*//' || true
+          tail -c 300 render.log | grep -c "done" | sed 's/^/done lines: /'
+      - name: check + upload
+        run: |
+          set +x
+          cd /tmp/work
+          [ -f out.mp4 ] || { echo "no video"; exit 1; }
+          spec=$(ffmpeg -i out.mp4 2>&1 | grep -E "Stream #0:0" | grep -oE "[0-9]{3,4}x[0-9]{3,4}|[0-9.]+ fps" | paste -sd' ')
+          echo "format: $spec"
+          case "$spec" in "1920x1080 30 fps"*) ;; *) echo "unexpected format"; exit 1;; esac
+          sz=$(stat -c %s out.mp4); echo "size: $sz"
+          [ "$sz" -gt 2000000 ] && [ "$sz" -lt 300000000 ] || { echo "size out of range"; exit 1; }
+          cp out.mp4 "r${{ matrix.id }}.mp4"
+          gh release upload "renders-$BATCH" "r${{ matrix.id }}.mp4" --repo "$GITHUB_REPOSITORY" --clobber
