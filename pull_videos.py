@@ -6,6 +6,13 @@
   python3 pull_videos.py --status        # how many are waiting in the cloud / already pulled / not posted yet
   python3 pull_videos.py --mark-posted all          # you have posted everything pulled so far: frees the cloud copies
   python3 pull_videos.py --mark-posted KEY [KEY..]  # only these (KEY = folder name in TODAY.md)
+
+DAILY MODE (one video per channel, fixed folders):
+  python3 pull_videos.py --daily         # ~/post/NN-channel/{partNN__story.mp4, partNN__story.md, thumb_template.png}: ONE folder per channel, always the same
+  python3 pull_videos.py --daily --only 01 05    # only these channels
+  If a channel folder already holds a video, the script treats it as POSTED: marks it posted (frees the cloud copy), deletes
+  the folder files, then downloads that channel's next video (oldest part first). All channels download in parallel.
+  Folder ~/post/TODAY.md = titles + where each file is. Option --post-dir PATH (default ~/post).
 Options: --dir PATH (default ~/post-queue)   --user NAME (gh account, default skok47)   --threads N (default 6)
 
 One-time setup:  gh auth login   (web login as skok47)   then run this file. It never changes your gh account:
@@ -72,12 +79,89 @@ def write_today(root, state):
     return len(rows)
 
 
+def daily(a, assets, entries, marked):
+    """One fixed folder per channel. Old video there = already posted: mark it, delete it, fetch the next one."""
+    root = a.post_dir; os.makedirs(root, exist_ok=True)
+    branding = os.path.join(root, ".branding")
+    if "branding.tar.gz" in assets and not os.path.isdir(branding):
+        bt = os.path.join(root, ".branding.tar.gz"); download(assets["branding.tar.gz"]["id"], bt, a.user)
+        os.makedirs(branding); tarfile.open(bt).extractall(branding); os.remove(bt)
+    import fcntl
+    lk = open(os.path.join(root, ".lock"), "w")
+    try: fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: sys.exit("another pull_videos --daily is already running")
+    chans = {}
+    for e in entries: chans.setdefault(e["channel"], e)
+    names = {c: "%02d-%s" % (c, re.sub(r"[^a-z0-9]+", "-", e["channel_en"].lower()).strip("-")) for c, e in chans.items()}
+    for d in os.listdir(root):                      # channels already on disk (even if the cloud has nothing more for them)
+        m = re.match(r"(\d\d)-", d)
+        if m and os.path.isdir(os.path.join(root, d)): names.setdefault(int(m.group(1)), d)
+    only = {int(x) for x in a.only} if a.only else None
+    # 1) old videos: mark posted (parallel), then delete the files
+    olds = {}
+    for c, n in names.items():
+        kf = os.path.join(root, n, ".key")
+        if os.path.exists(kf) and (only is None or c in only): olds[c] = open(kf).read().strip()
+    def mark(kv):
+        c, k = kv
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "pulled__" + k); open(p, "w").write("1")
+            return gh(["release", "upload", INDEX, p, "--repo", REPO, "--clobber"], a.user, capture_output=True).returncode == 0
+    with ThreadPoolExecutor(a.threads) as ex: oks = list(ex.map(mark, olds.items()))
+    skip = set()
+    for (c, k), ok in zip(olds.items(), oks):
+        if ok: marked.add(k)
+        else: skip.add(c); print(f"  WARNING {names[c]}: could not mark {k} as posted: channel skipped, old video kept; run again", flush=True)
+    # 2) pick next per channel (oldest part first, then oldest finished)
+    todo = {}
+    prev = lambda e: "%s__%s__p%d" % (e["channel"], e["story"], e["part"] - 1)
+    started = lambda e: e["part"] > 1 and (prev(e) in marked or prev(e) in olds.values())    # previous part already posted
+    for e in sorted(entries, key=lambda x: (0 if started(x) else 1, x["part"], x["ready"], x["channel"])):
+        c = e["channel"]
+        if (only is None or c in only) and c not in skip and c not in todo and e["key"] not in marked and e["key"] not in olds.values(): todo[c] = e
+    def one(c):
+        e = todo.get(c); folder = os.path.join(root, names[c])
+        if c in olds and olds[c] in marked:
+            for f in os.listdir(folder): os.remove(os.path.join(folder, f))
+        if not e: return None
+        os.makedirs(folder, exist_ok=True)
+        pre = "part%02d__%s" % (e["part"], e["story"]); vp = os.path.join(folder, pre + ".mp4")     # prefix = order check at a glance
+        try:
+            download(e["asset_id"], vp, a.user)
+            if e.get("size") and os.path.getsize(vp) != e["size"]: raise RuntimeError("size mismatch")
+        except Exception as ex:
+            if os.path.exists(vp): os.remove(vp)
+            print(f"  FAILED {e['key']}: {ex}", flush=True); return None
+        open(os.path.join(folder, pre + ".md"), "w", encoding="utf-8").write(e.get("post", ""))
+        th = [os.path.join(dp, f) for dp, _, fs in os.walk(branding) for f in fs if f == "thumb_template_1280x720.png" and re.search(r"/%02d-" % c, dp + "/")]
+        if th: open(os.path.join(folder, "thumb_template.png"), "wb").write(open(th[0], "rb").read())
+        open(os.path.join(folder, ".key"), "w").write(e["key"])
+        e["order"] = "first part" if e["part"] == 1 else ("OK: part %d of this story was posted before" % (e["part"] - 1) if started(e) else
+                     "WARNING: part %d of this story was never marked posted here (posted by hand? if not, post it first)" % (e["part"] - 1))
+        print(f"  {names[c]}: {pre} ({os.path.getsize(vp) / 1e6:.0f} MB) {e['order'] if e['order'][0] == 'W' else ''}", flush=True); return e
+    t0 = time.time()
+    with ThreadPoolExecutor(a.threads) as ex: got = [e for e in ex.map(one, sorted((set(todo) | set(olds)) - skip)) if e]
+    out = ["# TODAY: one video per channel (fixed folders). Check the Khmer text. Tick 'altered or synthetic content' on YouTube.", ""]
+    for e in sorted(got, key=lambda x: x["channel"]):
+        en, kh = titles(e.get("post", ""))
+        out += [f"## {names[e['channel']]} : {e['story']} Part {e['part']}", f"- Title EN: {en}", f"- Title KH: {kh}", f"- Order check: {e['order']}", f"- Folder: {names[e['channel']]}/ (part{e['part']:02d}__{e['story']}.mp4 + .md, thumb_template.png)", ""]
+    open(os.path.join(root, "TODAY.md"), "w", encoding="utf-8").write("\n".join(out))
+    print(f"daily: {len(got)} channels ready in {time.time() - t0:.0f}s. List: {os.path.join(root, 'TODAY.md')}")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Pull finished videos (account skok47).")
     ap.add_argument("--dir", default=os.path.expanduser("~/post-queue")); ap.add_argument("--user", default="skok47")
     ap.add_argument("--limit", type=int, default=0); ap.add_argument("--threads", type=int, default=6)
+    ap.add_argument("--daily", action="store_true"); ap.add_argument("--post-dir", default=os.path.expanduser("~/post")); ap.add_argument("--only", nargs="+")
     ap.add_argument("--status", action="store_true"); ap.add_argument("--mark-posted", nargs="+")
     a = ap.parse_args()
+    if a.daily:
+        rel, assets = index_release(a.user)
+        if "outbox.json" not in assets: sys.exit("outbox.json missing: the render PC has not published yet")
+        os.makedirs(a.post_dir, exist_ok=True); tj = os.path.join(a.post_dir, ".outbox.json"); download(assets["outbox.json"]["id"], tj, a.user)
+        marked = {n[len("pulled__"):] for n in assets if n.startswith("pulled__")}
+        daily(a, assets, json.load(open(tj, encoding="utf-8"))["entries"], marked); return
     root = a.dir; os.makedirs(root, exist_ok=True); sf = os.path.join(root, ".state.json")
     state = json.load(open(sf)) if os.path.exists(sf) else {}
     save = lambda: (json.dump(state, open(sf + ".tmp", "w"), ensure_ascii=False, indent=1), os.replace(sf + ".tmp", sf))
