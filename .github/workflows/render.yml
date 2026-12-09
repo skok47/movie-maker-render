@@ -26,7 +26,7 @@ jobs:
           set +x
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:CODE_KEY -in "jobs/$BATCH.enc" -out /tmp/jobs.txt
           n=$(grep -c . /tmp/jobs.txt)
-          echo "ids=$(seq 0 $((n-1)) | paste -sd, | sed 's/^/[/;s/$/]/')" >> "$GITHUB_OUTPUT"
+          echo "ids=$(grep . /tmp/jobs.txt | paste -sd, | sed 's/^/[/;s/$/]/')" >> "$GITHUB_OUTPUT"
           echo "$n parts, $n runners"
           gh release view "renders-$BATCH" >/dev/null 2>&1 || gh release create "renders-$BATCH" --draft --title "renders-$BATCH" --notes "cloud renders" >/dev/null
   render:
