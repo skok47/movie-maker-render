@@ -79,7 +79,7 @@ def write_today(root, state):
     return len(rows)
 
 
-def daily(a, assets, entries, marked):
+def daily(a, assets, entries, marked, stories=None):
     """One fixed folder per channel. Old video there = already posted: mark it, delete it, fetch the next one."""
     root = a.post_dir; os.makedirs(root, exist_ok=True)
     branding = os.path.join(root, ".branding")
@@ -112,20 +112,37 @@ def daily(a, assets, entries, marked):
     for (c, k), ok in zip(olds.items(), oks):
         if ok: marked.add(k)
         else: skip.add(c); print(f"  WARNING {names[c]}: could not mark {k} as posted: channel skipped, old video kept; run again", flush=True)
-    # 2) pick next per channel (oldest part first, then oldest finished)
-    todo = {}
-    prev = lambda e: "%s__%s__p%d" % (e["channel"], e["story"], e["part"] - 1)
-    started = lambda e: e["part"] > 1 and (prev(e) in marked or prev(e) in olds.values())    # previous part already posted
-    for e in sorted(entries, key=lambda x: (0 if started(x) else 1, x["part"], x["ready"], x["channel"])):
-        c = e["channel"]
-        if (only is None or c in only) and c not in skip and c not in todo and e["key"] not in marked and e["key"] not in olds.values(): todo[c] = e
+    # 2) pick next per channel, STRICT story order (ledger S001, S002 ...): finish a story part 1,2,3.. before the next story starts
+    posted = {}                                            # (channel, slug) -> parts already posted
+    for k in marked:
+        m = re.match(r"(\d+)__(.+)__p(\d+)$", k)
+        if m: posted.setdefault((int(m.group(1)), m.group(2)), set()).add(int(m.group(3)))
+    byk = {(e["channel"], e["story"], e["part"]): e for e in entries}
+    todo, holds = {}, {}
+    for c in names:
+        if c in skip or (only is not None and c not in only): continue
+        mine = sorted((v["seq"], k.split("__", 1)[1], v["parts"]) for k, v in (stories or {}).items() if k.startswith("%d__" % c))
+        if a.ignore_order or not mine:                     # old index without story order, or owner forced it
+            cand = sorted((e for e in entries if e["channel"] == c and e["key"] not in marked), key=lambda x: ((stories or {}).get("%d__%s" % (c, x["story"]), {}).get("seq", 999), x["part"], x["ready"]))
+            if cand:
+                inf = (stories or {}).get("%d__%s" % (c, cand[0]["story"]), {})
+                todo[c] = dict(cand[0], seq=inf.get("seq", 0), parts=inf.get("parts", 0))
+            continue
+        for seq, slug, n in mine:
+            done = posted.get((c, slug), set())
+            if all(p in done for p in range(1, n + 1)): continue          # story finished: next story
+            nxt = min(p for p in range(1, n + 1) if p not in done)
+            e = byk.get((c, slug, nxt))
+            if e and e["key"] not in marked: todo[c] = dict(e, seq=seq, parts=n)
+            else: holds[c] = f"HOLD: next is story S{seq:03d} {slug} part {nxt}/{n}, not in the outbox yet (not rendered/uploaded, or posted by hand: use --ignore-order once)"
+            break
     def one(c):
         e = todo.get(c); folder = os.path.join(root, names[c])
         if c in olds and olds[c] in marked:
             for f in os.listdir(folder): os.remove(os.path.join(folder, f))
         if not e: return None
         os.makedirs(folder, exist_ok=True)
-        pre = "part%02d__%s" % (e["part"], e["story"]); vp = os.path.join(folder, pre + ".mp4")     # prefix = order check at a glance
+        pre = "S%03d_part%02d__%s" % (e["seq"], e["part"], e["story"]); vp = os.path.join(folder, pre + ".mp4")     # prefix = order check at a glance
         try:
             download(e["asset_id"], vp, a.user)
             if e.get("size") and os.path.getsize(vp) != e["size"]: raise RuntimeError("size mismatch")
@@ -136,15 +153,15 @@ def daily(a, assets, entries, marked):
         th = [os.path.join(dp, f) for dp, _, fs in os.walk(branding) for f in fs if f == "thumb_template_1280x720.png" and re.search(r"/%02d-" % c, dp + "/")]
         if th: open(os.path.join(folder, "thumb_template.png"), "wb").write(open(th[0], "rb").read())
         open(os.path.join(folder, ".key"), "w").write(e["key"])
-        e["order"] = "first part" if e["part"] == 1 else ("OK: part %d of this story was posted before" % (e["part"] - 1) if started(e) else
-                     "WARNING: part %d of this story was never marked posted here (posted by hand? if not, post it first)" % (e["part"] - 1))
-        print(f"  {names[c]}: {pre} ({os.path.getsize(vp) / 1e6:.0f} MB) {e['order'] if e['order'][0] == 'W' else ''}", flush=True); return e
+        e["order"] = ("story S%03d, part %d of %d: in ledger order" % (e["seq"], e["part"], e["parts"])) if e["seq"] else "order unknown (no story list in the index)"
+        print(f"  {names[c]}: {pre} ({os.path.getsize(vp) / 1e6:.0f} MB)", flush=True); return e
     t0 = time.time()
     with ThreadPoolExecutor(a.threads) as ex: got = [e for e in ex.map(one, sorted((set(todo) | set(olds)) - skip)) if e]
     out = ["# TODAY: one video per channel (fixed folders). Check the Khmer text. Tick 'altered or synthetic content' on YouTube.", ""]
     for e in sorted(got, key=lambda x: x["channel"]):
         en, kh = titles(e.get("post", ""))
-        out += [f"## {names[e['channel']]} : {e['story']} Part {e['part']}", f"- Title EN: {en}", f"- Title KH: {kh}", f"- Order check: {e['order']}", f"- Folder: {names[e['channel']]}/ (part{e['part']:02d}__{e['story']}.mp4 + .md, thumb_template.png)", ""]
+        out += [f"## {names[e['channel']]} : {e['story']} Part {e['part']}", f"- Title EN: {en}", f"- Title KH: {kh}", f"- Order check: {e['order']}", f"- Folder: {names[e['channel']]}/ (S{e['seq']:03d}_part{e['part']:02d}__{e['story']}.mp4 + .md, thumb_template.png)", ""]
+    for c in sorted(holds): out += [f"## {names[c]} : NOTHING NEW", f"- {holds[c]}", ""]; print(f"  {names[c]}: {holds[c]}", flush=True)
     open(os.path.join(root, "TODAY.md"), "w", encoding="utf-8").write("\n".join(out))
     print(f"daily: {len(got)} channels ready in {time.time() - t0:.0f}s. List: {os.path.join(root, 'TODAY.md')}")
 
@@ -153,7 +170,7 @@ def main():
     ap = argparse.ArgumentParser(description="Pull finished videos (account skok47).")
     ap.add_argument("--dir", default=os.path.expanduser("~/post-queue")); ap.add_argument("--user", default="skok47")
     ap.add_argument("--limit", type=int, default=0); ap.add_argument("--threads", type=int, default=6)
-    ap.add_argument("--daily", action="store_true"); ap.add_argument("--post-dir", default=os.path.expanduser("~/post")); ap.add_argument("--only", nargs="+")
+    ap.add_argument("--daily", action="store_true"); ap.add_argument("--post-dir", default=os.path.expanduser("~/post")); ap.add_argument("--only", nargs="+"); ap.add_argument("--ignore-order", action="store_true")
     ap.add_argument("--status", action="store_true"); ap.add_argument("--mark-posted", nargs="+")
     a = ap.parse_args()
     if a.daily:
@@ -161,7 +178,7 @@ def main():
         if "outbox.json" not in assets: sys.exit("outbox.json missing: the render PC has not published yet")
         os.makedirs(a.post_dir, exist_ok=True); tj = os.path.join(a.post_dir, ".outbox.json"); download(assets["outbox.json"]["id"], tj, a.user)
         marked = {n[len("pulled__"):] for n in assets if n.startswith("pulled__")}
-        daily(a, assets, json.load(open(tj, encoding="utf-8"))["entries"], marked); return
+        doc = json.load(open(tj, encoding="utf-8")); daily(a, assets, doc["entries"], marked, doc.get("stories")); return
     root = a.dir; os.makedirs(root, exist_ok=True); sf = os.path.join(root, ".state.json")
     state = json.load(open(sf)) if os.path.exists(sf) else {}
     save = lambda: (json.dump(state, open(sf + ".tmp", "w"), ensure_ascii=False, indent=1), os.replace(sf + ".tmp", sf))
