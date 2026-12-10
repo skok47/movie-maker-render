@@ -97,6 +97,9 @@ def daily(a, assets, entries, marked, stories=None):
         m = re.match(r"(\d\d)-", d)
         if m and os.path.isdir(os.path.join(root, d)): names.setdefault(int(m.group(1)), d)
     only = {int(x) for x in a.only} if a.only else None
+    for dp, _, fs in os.walk(root):                  # leftovers of a download that was cut (power/internet)
+        for f in fs:
+            if f.endswith(".part") and not dp.startswith(branding): os.remove(os.path.join(dp, f))
     # 1) old videos: mark posted (parallel), then delete the files
     olds = {}
     for c, n in names.items():
@@ -143,12 +146,17 @@ def daily(a, assets, entries, marked, stories=None):
         if not e: return None
         os.makedirs(folder, exist_ok=True)
         pre = "S%03d_part%02d__%s" % (e["seq"], e["part"], e["story"]); vp = os.path.join(folder, pre + ".mp4")     # prefix = order check at a glance
-        try:
-            download(e["asset_id"], vp, a.user)
-            if e.get("size") and os.path.getsize(vp) != e["size"]: raise RuntimeError("size mismatch")
-        except Exception as ex:
-            if os.path.exists(vp): os.remove(vp)
-            print(f"  FAILED {e['key']}: {ex}", flush=True); return None
+        for attempt in (1, 2, 3):                          # internet drop mid-download: retry, a half file never stays
+            try:
+                download(e["asset_id"], vp, a.user)
+                if e.get("size") and os.path.getsize(vp) != e["size"]: raise RuntimeError("size mismatch")
+                break
+            except Exception as ex:
+                for f in (vp, vp + ".part"):
+                    if os.path.exists(f): os.remove(f)
+                if attempt == 3:
+                    print(f"  FAILED {e['key']}: {ex} (run the same command again, it continues)", flush=True); return None
+                time.sleep(5 * attempt)
         open(os.path.join(folder, pre + ".md"), "w", encoding="utf-8").write(e.get("post", ""))
         th = [os.path.join(dp, f) for dp, _, fs in os.walk(branding) for f in fs if f == "thumb_template_1280x720.png" and re.search(r"/%02d-" % c, dp + "/")]
         if th: open(os.path.join(folder, "thumb_template.png"), "wb").write(open(th[0], "rb").read())
