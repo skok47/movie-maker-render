@@ -47,6 +47,19 @@ def api_json(path, user):
     return [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
 
 
+def preflight(user, path):
+    """Before any download: right account, repo reachable, enough disk. Stops with a clear message."""
+    import shutil
+    if not shutil.which("gh"): sys.exit("STOP: the gh CLI is not installed (https://cli.github.com)")
+    r = subprocess.run(["gh", "auth", "token", "--user", user], capture_output=True, text=True)
+    if r.returncode or not r.stdout.strip(): sys.exit(f"STOP: no gh login for account {user}. Run: gh auth login   (log in as {user}, not another account)")
+    r = gh(["api", f"repos/{REPO}", "--jq", ".permissions.push"], user, capture_output=True, text=True)
+    if r.returncode: sys.exit(f"STOP: account {user} cannot reach {REPO} (wrong account, no internet, or login expired): " + r.stderr.strip()[:150])
+    os.makedirs(path, exist_ok=True); free = shutil.disk_usage(path).free / 1e9
+    if free < 10: sys.exit(f"STOP: only {free:.0f} GB free here, need 10 GB. Free some disk, then run again")
+    print(f"preflight ok: account {user}, repo reachable, {free:.0f} GB free", flush=True)
+
+
 def index_release(user):
     out = gh(["api", f"repos/{REPO}/releases", "--paginate", "--jq", ".[]"], user, capture_output=True, text=True).stdout
     rel = next((json.loads(l) for l in out.splitlines() if l.strip() and json.loads(l)["name"] == INDEX), None)
@@ -181,6 +194,7 @@ def main():
     ap.add_argument("--daily", action="store_true"); ap.add_argument("--post-dir", default=os.path.expanduser("~/post")); ap.add_argument("--only", nargs="+"); ap.add_argument("--ignore-order", action="store_true")
     ap.add_argument("--status", action="store_true"); ap.add_argument("--mark-posted", nargs="+")
     a = ap.parse_args()
+    preflight(a.user, a.post_dir if a.daily else a.dir)
     if a.daily:
         rel, assets = index_release(a.user)
         if "outbox.json" not in assets: sys.exit("outbox.json missing: the render PC has not published yet")
