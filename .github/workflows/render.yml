@@ -47,13 +47,19 @@ jobs:
         run: |
           set +x
           ok=0
-          for i in 1 2 3 4 5 6; do
-            curl -fsL -o /tmp/ff.tar.xz https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz && xz -t /tmp/ff.tar.xz 2>/dev/null && { ok=1; break; }
-            echo "ffmpeg download try $i failed"; sleep $((i * 20))
+          for i in 1 2 3 4; do
+            for u in https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz https://www.johnvansickle.com/ffmpeg/old-releases/ffmpeg-7.0.2-amd64-static.tar.xz; do
+              curl -fsL --max-time 300 -o /tmp/ff.tar.xz "$u" && xz -t /tmp/ff.tar.xz 2>/dev/null && { ok=1; break 2; }
+            done
+            echo "ffmpeg download try $i failed"; sleep $((i * 15))
           done
-          [ "$ok" = 1 ] || { echo "ffmpeg download failed"; exit 1; }
-          mkdir -p /tmp/ff && tar xf /tmp/ff.tar.xz -C /tmp/ff --strip-components=1
-          sudo cp /tmp/ff/ffmpeg /usr/local/bin/ffmpeg
+          if [ "$ok" = 1 ]; then
+            mkdir -p /tmp/ff && tar xf /tmp/ff.tar.xz -C /tmp/ff --strip-components=1
+            sudo cp /tmp/ff/ffmpeg /usr/local/bin/ffmpeg
+          else
+            echo "static ffmpeg unreachable: falling back to apt ffmpeg"
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null || { echo "ffmpeg install failed"; exit 1; }
+          fi
           sudo apt-get update -qq && sudo apt-get install -y -qq libgl1 libfontconfig1 libegl1 time >/dev/null
           pip install -q numpy==2.2.6 pillow==12.3.0 scipy==1.15.3 skia-python==144.1 soundfile==0.14.0
           ffmpeg -version | head -1
