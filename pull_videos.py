@@ -76,6 +76,16 @@ def download(asset_id, dest, user):
     os.replace(tmp, dest)
 
 
+def posted_keys(assets, user):
+    """Posted = pulled__<key> markers + the keys in pulled_archive.json (old markers moved there by the render PC)."""
+    keys = {n[len("pulled__"):] for n in assets if n.startswith("pulled__")}
+    if "pulled_archive.json" in assets:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "a.json"); download(assets["pulled_archive.json"]["id"], p, user)
+            keys |= set(json.load(open(p, encoding="utf-8"))["keys"])
+    return keys
+
+
 def titles(post):
     en = re.search(r"\*\*Title \(EN\):\*\*\s*(.+)", post); kh = re.search(r"\*\*Title \(KH[^)]*\):\*\*\s*(.+)", post)
     return (en.group(1).strip() if en else ""), (kh.group(1).strip() if kh else "")
@@ -199,7 +209,7 @@ def main():
         rel, assets = index_release(a.user)
         if "outbox.json" not in assets: sys.exit("outbox.json missing: the render PC has not published yet")
         os.makedirs(a.post_dir, exist_ok=True); tj = os.path.join(a.post_dir, ".outbox.json"); download(assets["outbox.json"]["id"], tj, a.user)
-        marked = {n[len("pulled__"):] for n in assets if n.startswith("pulled__")}
+        marked = posted_keys(assets, a.user)
         doc = json.load(open(tj, encoding="utf-8")); daily(a, assets, doc["entries"], marked, doc.get("stories")); return
     root = a.dir; os.makedirs(root, exist_ok=True); sf = os.path.join(root, ".state.json")
     state = json.load(open(sf)) if os.path.exists(sf) else {}
@@ -221,7 +231,7 @@ def main():
     if "outbox.json" not in assets: sys.exit("outbox.json missing: the render PC has not published yet")
     tmpj = os.path.join(root, ".outbox.json"); download(assets["outbox.json"]["id"], tmpj, a.user)
     entries = json.load(open(tmpj, encoding="utf-8"))["entries"]
-    marked = {n[len("pulled__"):] for n in assets if n.startswith("pulled__")}
+    marked = posted_keys(assets, a.user)
     new = [e for e in entries if e["key"] not in state and e["key"] not in marked]
     if a.status:
         print(f"in the cloud, not pulled: {len(new)} | pulled, not posted: {sum(1 for v in state.values() if not v.get('posted'))} | posted: {sum(1 for v in state.values() if v.get('posted'))}"); return
